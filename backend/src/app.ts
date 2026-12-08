@@ -37,6 +37,8 @@ export function buildApp(database: CapitalDatabase = pool, metadata: CountryMeta
     });
   }
 
+  app.get("/live", async () => ({ ok: true }));
+
   app.get("/health", async (_request, reply) => {
     try {
       await database.query("select 1");

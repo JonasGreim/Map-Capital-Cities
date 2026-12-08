@@ -1,118 +1,130 @@
-# Free Render deployment
+# Render deployment with Neon PostgreSQL
 
 [Project overview](../README.md) · [Local Docker setup](development.md) · [Testing](testing.md)
 
-The application is publicly deployed on Render:
-[frontend](https://map-capitals-web.onrender.com/) ·
-[API](https://map-capitals-api.onrender.com/) ([health](https://map-capitals-api.onrender.com/health)).
-The owner has manually verified the interactive map, capital loading, CRUD and
-reset in production. This does not establish that every live acceptance check
-below has passed. PostgreSQL owns the import state/metadata and the frontend
-handles a slow initial request.
-
-## Architecture and cost boundary
-
-| Resource | Blueprint configuration | Connection |
+| Resource | Configuration | Connection |
 | --- | --- | --- |
-| `map-capitals-web` | Static Site, globally served; root workspace build | Browser calls the API's public HTTPS URL |
-| `map-capitals-api` | Docker Web Service, **Free**, Frankfurt | Internal `DATABASE_URL` from the database reference |
-| `map-capitals-db` | PostgreSQL **16**, **Free**, Frankfurt | External database access disabled with `ipAllowList: []` |
+| [map-capitals-web](https://map-capitals-web.onrender.com/) | Render Static Site | Browser calls the public HTTPS API |
+| [map-capitals-api](https://map-capitals-api.onrender.com/) | Render Free Docker Web Service, Frankfurt | Direct PostgreSQL via `DATABASE_URL` |
+| Neon `production` branch | Free, AWS Frankfurt, fixed 0.25 CU | `neondb` over verified TLS |
 
-Only the owner creates these resources. Do not select paid instances, disks,
-preview environments or upgrades. Static sites have no compute `plan` property;
-adding `plan: free` to the static service is not supported. API and DB explicitly
-select `free` to avoid paid defaults. Both services deploy from `main` only after
-its CI checks pass. No separate frontend Docker server is needed on Render.
+This guide describes the target deployment. The production Neon cutover and
+live verification are pending. Both Render services deploy from `main` after CI
+passes. The API image includes
+`db/schema.sql` and the reset snapshot, and listens on Render's `PORT` (local
+default 3001). The static site builds from the workspace root with Node 24.22.1
+and its bundled npm 11.19.1. `SKIP_INSTALL_DEPS` lets the Blueprint's explicit
+`npm ci --include=dev` handle installation before the Vite build.
 
-The backend image already contains `db/schema.sql` and `db/default-capitals.json`.
-It binds to `0.0.0.0:$PORT` (Render supplies the port; local default remains 3001).
-The static build pins Node 24.22.1 and uses Render's provided npm to install the
-root workspaces, including development tools, and build the frontend:
+## Owner cutover
 
-```bash
-npm ci --include=dev && npm run build -w frontend
-```
+1. In the Neon Console, confirm the existing Free project is in **AWS Frankfurt**
+   with branch `production`, database `neondb`, a fixed 0.25 CU compute, and a
+   role that can create tables and sequences in its schema. For a fresh setup,
+   create a Free project in that region and configure the branch and compute
+   with those settings. Free computes suspend after five idle minutes.
+2. In Neon **Connect**, select the branch, database and role. Turn off
+   **Connection pooling** and copy the direct PostgreSQL URI. Change its
+   `sslmode` to `verify-full` for certificate chain and hostname verification.
+   The app enables SCRAM channel binding via pg's `enableChannelBinding`.
+   The pg driver can negotiate SCRAM-PLUS when offered. It does not enforce
+   libpq's URI-level `channel_binding=require` policy. Keep the URI private.
+3. After merging, record the migration commit SHA on `main` and open the
+   existing Blueprint in Render. Verify the merged Blueprint has synchronized,
+   or review and sync it manually before continuing. Confirm the same frontend
+   and API services, `/live` as the health check and no Render database in the
+   configuration. A deploy triggered before the secret is updated may fail startup.
+4. Open **map-capitals-api → Environment**. Replace `DATABASE_URL` with the
+   direct Neon URI with `sslmode=verify-full` and set or confirm a valid
+   private `RESTCOUNTRIES_API_KEY` for the first import. Keep `CORS_ORIGINS`
+   set to the frontend's exact HTTPS origin. Choose **Save, rebuild, and
+   deploy** to build from the linked `main` branch. The **Save and deploy**
+   option reuses the existing build and can start the old application with the
+   new credentials. To target the recorded SHA explicitly,
+   choose **Save only**, then **Manual Deploy → Deploy a specific commit**
+   and select that SHA. Render disables automatic deploys when you use this
+   Dashboard option, so restore **After CI Checks Pass** after verification.
+   Later Blueprint syncs preserve the manually configured `DATABASE_URL`
+   (`sync: false`). [Render environment save options](https://render.com/docs/configure-environment-variables)
+   · [Render manual deploy options](https://render.com/docs/deploys#deploying-a-specific-commit)
+5. In **Events**, verify the successful API deploy's SHA matches the recorded
+   migration SHA or a later `main` commit containing it. Verify HTTPS
+   `GET /live` returns 200 and **Settings → Health Checks** shows `/live`.
+   Check **Logs** for successful first-time initialization in `seeded` mode.
+   Complete the live checks below before deleting the old database.
+6. After verification, confirm the current Blueprint omits `map-capitals-db`
+   and no service or environment group still uses it. If the expired resource
+   is still present, verify its name and that the data is disposable before
+   deleting it in that database's Render Dashboard settings. Removing the
+   YAML definition leaves the old resource intact. Future syncs of the
+   updated Blueprint will not recreate it.
 
-Node 24.22.1 [bundles npm 11.19.1](https://github.com/nodejs/node/blob/v24.22.1/deps/npm/package.json),
-matching the repository's npm version; no version override is needed. A global
-npm installation attempts to modify Render's read-only system installation
-(`/usr/lib/node_modules/npm`) and fails with `EROFS` before dependency installation.
-`SKIP_INSTALL_DEPS` avoids Render's earlier implicit install. Local validation
-does not establish that the actual Render deployment succeeds; verify its build
-logs after deployment.
+For a new deployment, create a Blueprint from `main` and the root
+`render.yaml` in a Render Hobby workspace. Review its two services and Free API
+plan before applying. Render prompts for `DATABASE_URL`, `RESTCOUNTRIES_API_KEY`,
+`CORS_ORIGINS`, `VITE_API_BASE_URL` and `VITE_MAPBOX_TOKEN` during creation.
+Use exact public HTTPS origins without a trailing slash. Use a public Mapbox
+token with the required scopes and frontend URL restriction. Vite embeds its
+settings in the static build, so rebuild the frontend if those values change.
+Keep database and REST Countries credentials in the API environment, out of
+Git, build assets, logs and screenshots.
 
-## Owner setup in the Render Dashboard
+## Startup and health
 
-1. Create/sign into a Render account and use a **Hobby workspace**. Review Billing:
-   do not enable paid resources. To keep this demo at zero cost, do not add a
-   payment method; included-usage exhaustion can then suspend services/builds
-   instead of billing overages. If a card is already present, review billing and
-   spend controls before proceeding: a build-pipeline spend limit does **not**
-   by itself guarantee that bandwidth overages cannot be billed.
-2. Connect GitHub and authorize Render's GitHub App for the private
-   `JonasGreim/Map-Capital-Cities` repository. Keep repository access restricted to
-   the required repository. Ensure no other Free Postgres is active in this
-   workspace; Render permits only one.
-3. Select **New → Blueprint**, connect that repository, select `main`, and use
-   the root `render.yaml`. Review the proposed changes: exactly one static site,
-   one Free API and one Free PostgreSQL 16 in Frankfurt. Do not apply a proposal
-   containing paid plans. Service names can receive a suffix if already taken.
-4. Fill the four prompted settings below. The example service URLs match the
-   current deployment; for a new deployment, use the actual URLs displayed by
-   Render. Neither an internal API hostname nor a PostgreSQL URL belongs in Vite.
+The API waits for PostgreSQL, takes an advisory transaction lock on first
+initialization, fetches REST Countries data, and commits the schema, capitals,
+metadata and completion marker together. A failed initialization rolls back.
+The API opens its listener only after initialization succeeds. Later starts
+load metadata from PostgreSQL without reimporting, and CRUD changes persist
+across restarts. The key can be removed after a successful import and kept
+privately for a future empty database.
 
-   | Service / setting | Value supplied by the owner |
-   | --- | --- |
-   | API / `RESTCOUNTRIES_API_KEY` | Private REST Countries v5 bearer key; runtime only, needed for the first successful DB initialization |
-   | API / `CORS_ORIGINS` | Exact static-site origin, e.g. `https://map-capitals-web.onrender.com`; no trailing slash/path; multiple origins comma-separated |
-   | Web / `VITE_MAPBOX_TOKEN` | Public `pk` Mapbox token with the existing map's required scopes; authorize the final static-site URL in Mapbox |
-   | Web / `VITE_API_BASE_URL` | Public API HTTPS origin, e.g. `https://map-capitals-api.onrender.com`; no secret/key/query string |
+Render probes `GET /live` every few seconds without querying PostgreSQL.
+Use `GET /health` on demand to check database availability. An outage can
+return 500 from `/health` while Render sees a live API. This allows temporary
+database interruptions to recover without a Render restart and lets Neon
+suspend during idle periods. Avoid scheduled pings and database polling.
 
-5. Apply the Blueprint only after reviewing Free plans and secrets. It supplies
-   `DATABASE_URL` through `fromDatabase.connectionString` and enables
-   `PUBLIC_DEMO=true`; do not paste DB credentials into YAML. The API health check
-   is `/health`; schema creation/import happen in ordinary container startup,
-   without a shell, one-off job or pre-deploy migration command.
-6. Confirm the actual `onrender.com` URLs on both services. If Render assigned a
-   suffix, correct `VITE_API_BASE_URL` on the static site and `CORS_ORIGINS` on the
-   API in **Environment**. Redeploy the API and **rebuild/redeploy the static
-   site**. Vite settings are embedded in the built JavaScript; restarting only the
-   API cannot update them. `sync: false` settings are entered at creation and
-   retained on later Blueprint syncs, not re-prompted on every sync.
-7. Check **Events/Deploys** for a successful build and healthy API. Use the live
-   checks below when validating a new deployment or a deployment change.
+The pg pool discards broken idle connections so subsequent requests can
+reconnect. The per-connection timeout remains two seconds, with bounded retries
+during startup. Individual requests can fail during an outage or slow
+reconnect. The two-second timeout needs validation against a suspended Neon
+compute. Measure the first capital request in the warm-API check below before
+considering a change.
 
-Never put `.env`, private REST Countries keys, DB URLs/passwords, dashboard
-screenshots containing secrets or generated build artifacts in Git. Vite's
-`VITE_*` values are public; only public Mapbox/API settings belong there.
-Use a dedicated public Mapbox token with `styles:read` and `fonts:read` and an
-allowed URL matching the actual static-site origin. Default public tokens cannot
-be URL-restricted; do not assume that editing a default token adds protection.
-For local smoke tests authorize `http://localhost:5190` on a suitable separate
-test token (URL restrictions do not support IP addresses or wildcard characters).
-Mapbox usage/trial limits are separate from Render's zero-cost compute plans;
-the owner must review their existing Mapbox account's usage before publication.
+## Free-tier usage
 
-## First boot, persistence and reset
+As of 8 December 2026, Neon documents 100 projects, 10 branches per project,
+100 CU-hours and 5 GB of public transfer per project per month, and 1 GB of
+PostgreSQL storage per project with a 20 GB total storage cap. At 0.25 CU,
+100 CU-hours covers 400 active hours if this is the only compute in the project.
+The idle window before suspension counts as active time. Compute or public
+transfer exhaustion can suspend compute until the next billing period. Monitor
+project usage and recheck [Neon's published limits](https://neon.com/docs/introduction/plans).
 
-On an empty managed database, startup obtains a transaction advisory lock,
-fetches the paginated REST Countries data, applies the idempotent schema, and
-commits capitals, metadata and the completion marker together. An error rolls
-back the initialization; fix the key/connectivity and redeploy rather than
-marking an incomplete import as successful. `/health` becomes available only
-after initialization and actually queries PostgreSQL.
-
-Later starts load metadata directly from PostgreSQL, do not validate/use the
-REST Countries key, and do not fetch or reset capitals. The private key can be
-removed from the API's environment after successful initialization; keep a valid
-key available privately for a replacement database. Manual CRUD edits and
-deletions survive API restarts. No persistent container filesystem is required.
-
-This is an intentionally **public, anonymous, shared CRUD demo**. Any visitor can
-create/edit/delete and use **Reset to default**. Reset replaces capital rows with
-the checked-in snapshot for everyone and keeps the stored country metadata.
-It is not an account-specific operation, authentication or a backup facility.
-The data is disposable; do not enter personal or valuable information.
+- **Render compute.** The workspace shares 750 Free instance hours per calendar
+  month across its running Free web services. At exhaustion, Render suspends
+  those services until the next month. The Free API normally spins down after
+  15 minutes without inbound traffic and can take about a minute to wake.
+  [Render Free limits](https://render.com/docs/free)
+- **Render bandwidth and builds.** A Hobby workspace currently includes 5 GB
+  of outbound bandwidth and 500 Starter pipeline minutes per month, shared
+  across services. Both the static site and API use these allowances. With a
+  payment method, Render can bill for overages. Without one, bandwidth
+  exhaustion suspends Free services and pipeline exhaustion pauses new builds
+  until the next month. Existing builds can still serve when only the pipeline
+  allowance is exhausted. A pipeline spend limit applies to builds.
+  [Render bandwidth](https://render.com/docs/outbound-bandwidth) · [Render build pipeline](https://render.com/docs/build-pipeline)
+- **Service-initiated traffic.** Render can separately suspend a Free web
+  service for unusually high public outbound traffic, including connections to
+  external databases such as Neon and requests to REST Countries. Render does
+  not publish a numeric threshold. Review **Billing → Monthly Included Usage**
+  and the API's **Metrics → Outbound Bandwidth** in Render. Check compute,
+  transfer and storage usage in the Neon Console.
+  [Render Free limits](https://render.com/docs/free) · [Render service metrics](https://render.com/docs/service-metrics) · [Neon plan limits](https://neon.com/docs/introduction/plans)
+- **Mapbox.** Mapbox GL JS counts web map loads against its own usage and
+  billing limits. Check the Mapbox account's **Statistics** page separately.
+  [Mapbox GL JS pricing](https://docs.mapbox.com/mapbox-gl-js/guides/pricing/) · [Mapbox usage statistics](https://docs.mapbox.com/accounts/guides/statistics/)
 
 ## Browser configuration and safety
 
@@ -151,96 +163,53 @@ return database diagnostics or credentials.
 
 ## Live acceptance checks
 
-The owner-reported production checks are summarized above; the full checklist
-below is retained for further validation and is not recorded as fully passed.
-
-1. Open the API's HTTPS `/health` and expect `200 {"ok":true}`. Check `/capital`
-   returns an array and `/capital/Berlin` returns one record with country facts.
-2. Open the Static Site in a fresh browser at desktop, 390px and 320px. Confirm
-   Mapbox, square markers, flag images, continent/population/currency facts,
-   search/filter, selection and keyboard focus. In Network, all capital requests
-   must target the public API HTTPS origin; no private hostname or REST key may
-   appear in frontend assets or requests.
-3. Create a uniquely named disposable capital, edit it, reload and delete it.
-   Use manual Reset once and confirm the default list returns. Verify the JSON
-   preflight and CORS headers with the real static origin. A different Origin
-   must not receive `Access-Control-Allow-Origin`; direct curl is still allowed.
-4. Make a visible edit, restart/redeploy the API, and confirm both that edit and
-   country facts remain. Startup logs should say `mode: 'loaded'`, not `seeded`;
-   repeat with the REST Countries key removed after the first successful import.
-5. Leave the API idle for **more than 15 minutes** without health pings or browser
-   polling. The static site should still load immediately. Its initial GET has
-   a 120-second budget; after about five seconds the non-blocking explanation
-   appears and after success it disappears. Writes/reset still have 15 seconds.
-   If the request fails, a visible error/keyboard-operable **Try again** must work
-   on the mobile Map tab, collapsed desktop sidebar and open capital list.
-6. Exercise allowed and rejected origins, an oversized body and write/reset 429
-   responses on the disposable demo. Monitor console/network and Render usage.
-
-Do not claim these checks passed until a real public Render deployment is tested.
-The local production smoke described in [Testing](testing.md) exercises separate
-HTTP origins, real PostgreSQL/Docker/Mapbox and built static assets; it does not
-establish Render TLS, GitHub authorization, assigned URLs, proxy behavior or a
-real Render idle wake-up.
-
-## Free-plan operations and database replacement
-
-Verified against official documentation on 28 October 2026; recheck before launch:
-
-- Free API instances spin down after roughly 15 idle minutes; waking takes about
-  a minute. Do not add keep-alive pings. Render can restart a free instance at any
-  time. There is no Free shell, persistent disk or one-off job facility.
-- Each workspace receives 750 Free instance hours per month. Static sites do not
-  sleep, but both services consume included bandwidth/build pipeline usage.
-  Exhaustion/overages can suspend builds/services or incur charges with a payment
-  method; check **Billing → Monthly Included Usage** and avoid paid upgrades.
-- Free PostgreSQL: one active Free DB per workspace, 1 GB, **expires after 30
-  days**, no backups. After expiry it is inaccessible without a paid upgrade;
-  Render deletes it after a further 14-day grace period. Do not rely on that
-  period as free access or backup. Schedule an owner reminder before expiry.
-
-For disposable replacement: save nothing valuable in this demo. The owner stops
-the API, deliberately removes the expired/old disposable DB in the Dashboard
-after checking its identity, and creates a new **Free PostgreSQL 16** in the same
-region. To keep the Blueprint authoritative, change its database `name` and the
-API's matching `fromDatabase.name` in a follow-up PR, then review/sync the Blueprint.
-Only one Free DB may be active; do not approve a paid replacement or assume that
-removing a YAML entry deletes an old resource. Re-enter the private REST Countries
-key before starting the API against the new connection. First startup creates the
-schema/imports data again; verify `/health`, facts, CRUD and reset. The static
-site needs no rebuild if its API URL is unchanged. Remove the import key again
-after success if desired. Verify no unmanaged old resources remain in Billing.
-
-For a different PostgreSQL provider, keep schema/bootstrap code unchanged and set
-the API's `DATABASE_URL` to that provider's connection string and required TLS
-options. Replace the Blueprint's `fromDatabase` entry with `sync: false`, set the
-actual secret in the Dashboard, and redeploy the API. Prefer a system-trusted CA;
-follow the provider's certificate requirements rather than disabling verification.
-Disposable visitor changes need not migrate: a fresh DB reimports metadata and
-capitals. If preservation is later required, arrange a deliberate `pg_dump`/restore
-before expiry, including `capitals`, `country_metadata` and `import_state`; the
-owner must temporarily allow their own IP for an external DB export, then revoke
-it. Never restore a completion marker without the corresponding schema/metadata.
+1. **Warm Render API and warm Neon.** Verify HTTPS `/live` and `/health`
+   return 200. Verify `/capital` returns the
+   imported list and the deployed frontend displays markers and country facts.
+   Check the frontend uses the public HTTPS API origin and the API's CORS
+   allowlist matches the static site's exact origin.
+2. Create and edit a uniquely named disposable capital. Restart the API, verify
+   the edit persists, and check startup mode is `loaded`. Delete the record.
+   Use **Reset to default** only when discarding shared demo edits is acceptable.
+   The demo is public and anonymous, and reset applies to all visitors. Public
+   writes and resets have separate shared request limits.
+3. **Warm Render API and suspended Neon.** After a successful capital request,
+   wait more than five minutes without database-backed requests or browser
+   polling. Confirm Neon is suspended in its console. Check `/live` once to
+   confirm Render is still warm. Send one `GET /capital` as the first
+   database-backed request, without calling `/health` first. Confirm Neon
+   wakes and that this first request returns 200 with capitals. Record its
+   duration and any timeout. A successful retry alone leaves this check open.
+4. **Both Render and Neon suspended.** Leave both services idle for more than
+   15 minutes without probing either. Confirm their idle states in the
+   dashboards, then open the frontend and verify that capitals load after both
+   services wake. If the initial request fails, verify the frontend retry
+   recovers and record the initial failure.
+5. **Temporary database connection failure.** During an observed transient
+   interruption with the API already running, verify `/live` still returns
+   200 and `/health` reports the database failure. Once connectivity returns,
+   verify `/health` and a fresh `GET /capital` return 200 without restarting
+   the API. Record this check as pending if no interruption is observed.
 
 ## Troubleshooting
 
-- **API not healthy:** examine API Deploys/Logs. Safe readiness/import errors
-  distinguish missing key, invalid data and database startup. Check DB region,
-  availability/expiry, `DATABASE_URL` reference and first-import key. Do not paste
-  raw connection strings or keys into issue comments. A failed import is retryable
-  on redeploy; no SQL-console "mark complete" workaround is needed.
-- **CORS or failed fetch:** compare the browser's exact Origin with
-  `CORS_ORIGINS`; verify the API's public HTTPS URL. Rebuild the static site after
-  changing `VITE_API_BASE_URL`. Relative `/capital` on a separately hosted static
-  site means the setting was missing at build time.
-- **Map/flags unavailable:** inspect Mapbox URL restrictions, token scopes and
-  external CDN requests. Capital loading and map-resource errors are independent.
-- **429:** wait the advertised window. Do not spam Retry or restart the service
-  to evade limits; other visitors share the allowance.
-- **Static build failed:** verify Node/npm versions, root lockfile, dev dependencies
-  and `frontend/dist`. Do not set the service root directory to `frontend`.
+- If the API fails startup, check Deploys and Logs, Neon compute status, the
+  direct host and `sslmode=verify-full`, schema permissions and the REST
+  Countries key. Fix the issue and redeploy to retry initialization.
+- If the frontend fails to fetch, check the exact `CORS_ORIGINS` and the built
+  `VITE_API_BASE_URL`. Rebuild after changing Vite settings. For missing maps
+  or flags, check Mapbox token restrictions and CDN requests.
+- If a public write returns 429, wait for the advertised retry window.
+- If the static build fails, check Node/npm, the workspace root and
+  `frontend/dist` as the publish directory.
 
-## Local validation evidence
+Local Docker Compose and CI use separate PostgreSQL databases. Local PostgreSQL
+tests validate schema, transactions and persistence. The production connection,
+REST Countries import and Neon idle wake-up require the owner cutover checks.
+The public JSON Schema validates Blueprint structure offline. An authenticated
+owner can also run `render blueprints validate render.yaml` for workspace checks.
+
+## Historical Render deployment validation
 
 On 28 October 2026, using Node 24.22.1 and npm 11.19.1:
 
@@ -266,23 +235,11 @@ On 28 October 2026, using Node 24.22.1 and npm 11.19.1:
   `npm audit --omit=dev` reported zero findings; full audit retains the existing
   Vite high/esbuild moderate advisories. The existing large-bundle warning remains.
 
-These are **local tests**, separate from the owner-reported production checks
-summarized above. They do not establish the full live acceptance checklist;
-account billing/quotas and idle wake-up still require owner/live verification.
+These local results predate the Neon migration.
 
 ## Official references
 
-- [Blueprint schema and supported fields](https://render.com/docs/blueprint-spec)
-- [Free tier and limits](https://render.com/docs/free)
-- [Blueprint setup](https://render.com/docs/infrastructure-as-code)
-- [Static sites](https://render.com/docs/static-sites)
-- [Node version selection](https://render.com/docs/node-version)
-- [Default environment variables](https://render.com/docs/environment-variables)
-- [PostgreSQL connections](https://render.com/docs/postgresql-creating-connecting)
-- [Mapbox URL restrictions](https://docs.mapbox.com/accounts/guides/tokens/)
-
-The checked-in file can be validated against Render's published JSON Schema
-without creating resources. An authenticated owner can additionally run
-`render blueprints validate render.yaml` (CLI 2.7+); this is validation, not deploy.
-Review the Dashboard proposal again because schema validation cannot prove
-account quotas, repository access, regional capacity or live service readiness.
+- [Render Blueprint specification](https://render.com/docs/blueprint-spec)
+- [Render HTTP health checks](https://render.com/docs/health-checks)
+- [Neon TLS and channel binding](https://neon.com/docs/connect/connect-securely)
+- [pg TLS and channel binding](https://node-postgres.com/features/ssl)
