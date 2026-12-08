@@ -15,9 +15,13 @@ test("GET /health checks the database before returning ok", async (t) => {
   assert.equal(response.headers["access-control-allow-origin"], "*");
 });
 
-test("GET /health does not report success when the database is unavailable", async (t) => {
+test("GET /live stays healthy while GET /health reports database unavailability", async (t) => {
   const app = buildApp({ query: async () => { throw new Error("Database unavailable"); } });
   t.after(() => app.close());
+
+  const live = await app.inject({ method: "GET", url: "/live" });
+  assert.equal(live.statusCode, 200);
+  assert.deepEqual(live.json(), { ok: true });
 
   const response = await app.inject({ method: "GET", url: "/health" });
 

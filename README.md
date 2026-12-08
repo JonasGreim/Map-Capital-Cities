@@ -126,8 +126,8 @@ first upgraded start. Failed imports roll back and can be retried. See the
 
 ## ☁️ Deployment <a name="deployment"></a>
 
-Hosted on Render: a Static Site (React), Free Web Service (Fastify), and Free PostgreSQL 16.
-The API has cold starts after inactivity; the database expires after 30 days and requires owner maintenance.
+The React static site and Fastify API run on Render. The API uses Neon Free
+PostgreSQL. Both the API and database compute can have cold starts after inactivity.
 
 The public demo uses an anonymous, shared dataset: changes are visible to everyone.
 **Reset to default** restores the default capitals for all visitors.

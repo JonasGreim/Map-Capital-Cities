@@ -4,9 +4,14 @@ import { setTimeout } from "node:timers/promises";
 
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
+  enableChannelBinding: true,
   connectionTimeoutMillis: 2_000,
   query_timeout: 5_000,
 });
+
+// pg discards a failed idle client. Handle the event so the next request can
+// open a fresh connection without an unhandled error terminating the process.
+pool.on("error", () => { console.warn("Idle PostgreSQL connection lost"); });
 
 // Only known temporary failures are retried. Never expose pg's raw messages:
 // they can include connection settings, role names or database names.
