@@ -126,8 +126,9 @@ first upgraded start. Failed imports roll back and can be retried. See the
 
 ## ☁️ Deployment <a name="deployment"></a>
 
-The React static site and Fastify API run on Render. The API uses Neon Free
-PostgreSQL. Both the API and database compute can have cold starts after inactivity.
+The React static site and Fastify API run on Render. The migration configures
+the API to use Neon Free PostgreSQL after the owner cutover. Production
+verification is pending. Both the API and database compute can have cold starts.
 
 The public demo uses an anonymous, shared dataset: changes are visible to everyone.
 **Reset to default** restores the default capitals for all visitors.

@@ -8,7 +8,9 @@
 | [map-capitals-api](https://map-capitals-api.onrender.com/) | Render Free Docker Web Service, Frankfurt | Direct PostgreSQL via `DATABASE_URL` |
 | Neon `production` branch | Free, AWS Frankfurt, fixed 0.25 CU | `neondb` over verified TLS |
 
-Both Render services deploy from `main` after CI passes. The API image includes
+This guide describes the target deployment. The production Neon cutover and
+live verification are pending. Both Render services deploy from `main` after CI
+passes. The API image includes
 `db/schema.sql` and the reset snapshot, and listens on Render's `PORT` (local
 default 3001). The static site builds from the workspace root with Node 24.22.1
 and its bundled npm 11.19.1. `SKIP_INSTALL_DEPS` lets the Blueprint's explicit
@@ -27,18 +29,29 @@ and its bundled npm 11.19.1. `SKIP_INSTALL_DEPS` lets the Blueprint's explicit
    The app enables SCRAM channel binding via pg's `enableChannelBinding`.
    The pg driver can negotiate SCRAM-PLUS when offered. It does not enforce
    libpq's URI-level `channel_binding=require` policy. Keep the URI private.
-3. After merging, open the existing Blueprint in Render. Verify it synced the
-   merged revision, or review and sync it manually. Confirm the same frontend
+3. After merging, record the migration commit SHA on `main` and open the
+   existing Blueprint in Render. Verify the merged Blueprint has synchronized,
+   or review and sync it manually before continuing. Confirm the same frontend
    and API services, `/live` as the health check and no Render database in the
    configuration. A deploy triggered before the secret is updated may fail startup.
-4. Open **map-capitals-api → Environment**. Replace `DATABASE_URL` with the Neon
-   URI and set or confirm a valid private `RESTCOUNTRIES_API_KEY` for the
-   first import. Keep `CORS_ORIGINS` set to the frontend's exact HTTPS origin.
-   Save and deploy the latest merged commit. Later Blueprint syncs preserve
-   the manually configured value of `DATABASE_URL` (`sync: false`). The
-   frontend keeps its existing API URL and Mapbox token.
-5. Check the API's **Events** and **Logs** for a healthy deploy and database
-   initialization in `seeded` mode. Complete the live checks below.
+4. Open **map-capitals-api → Environment**. Replace `DATABASE_URL` with the
+   direct Neon URI with `sslmode=verify-full` and set or confirm a valid
+   private `RESTCOUNTRIES_API_KEY` for the first import. Keep `CORS_ORIGINS`
+   set to the frontend's exact HTTPS origin. Choose **Save, rebuild, and
+   deploy** to build from the linked `main` branch. The **Save and deploy**
+   option reuses the existing build and can start the old application with the
+   new credentials. To target the recorded SHA explicitly,
+   choose **Save only**, then **Manual Deploy → Deploy a specific commit**
+   and select that SHA. Render disables automatic deploys when you use this
+   Dashboard option, so restore **After CI Checks Pass** after verification.
+   Later Blueprint syncs preserve the manually configured `DATABASE_URL`
+   (`sync: false`). [Render environment save options](https://render.com/docs/configure-environment-variables)
+   · [Render manual deploy options](https://render.com/docs/deploys#deploying-a-specific-commit)
+5. In **Events**, verify the successful API deploy's SHA matches the recorded
+   migration SHA or a later `main` commit containing it. Verify HTTPS
+   `GET /live` returns 200 and **Settings → Health Checks** shows `/live`.
+   Check **Logs** for successful first-time initialization in `seeded` mode.
+   Complete the live checks below before deleting the old database.
 6. After verification, confirm the current Blueprint omits `map-capitals-db`
    and no service or environment group still uses it. If the expired resource
    is still present, verify its name and that the data is disposable before
@@ -75,7 +88,9 @@ suspend during idle periods. Avoid scheduled pings and database polling.
 The pg pool discards broken idle connections so subsequent requests can
 reconnect. The per-connection timeout remains two seconds, with bounded retries
 during startup. Individual requests can fail during an outage or slow
-reconnect. Check measured latency from Render before changing the timeout.
+reconnect. The two-second timeout needs validation against a suspended Neon
+compute. Measure the first capital request in the warm-API check below before
+considering a change.
 
 ## Free-tier usage
 
@@ -87,11 +102,29 @@ The idle window before suspension counts as active time. Compute or public
 transfer exhaustion can suspend compute until the next billing period. Monitor
 project usage and recheck [Neon's published limits](https://neon.com/docs/introduction/plans).
 
-The Render Free API can spin down after roughly 15 idle minutes, and waking
-can take about a minute. The first database-backed request can also wait for
-Neon to wake. Render usage and billing limits are separate. Check
-[Render's Free instance limits](https://render.com/docs/free) and the workspace's
-included usage before applying changes.
+- **Render compute.** The workspace shares 750 Free instance hours per calendar
+  month across its running Free web services. At exhaustion, Render suspends
+  those services until the next month. The Free API normally spins down after
+  15 minutes without inbound traffic and can take about a minute to wake.
+  [Render Free limits](https://render.com/docs/free)
+- **Render bandwidth and builds.** A Hobby workspace currently includes 5 GB
+  of outbound bandwidth and 500 Starter pipeline minutes per month, shared
+  across services. Both the static site and API use these allowances. With a
+  payment method, Render can bill for overages. Without one, bandwidth
+  exhaustion suspends Free services and pipeline exhaustion pauses new builds
+  until the next month. Existing builds can still serve when only the pipeline
+  allowance is exhausted. A pipeline spend limit applies to builds.
+  [Render bandwidth](https://render.com/docs/outbound-bandwidth) · [Render build pipeline](https://render.com/docs/build-pipeline)
+- **Service-initiated traffic.** Render can separately suspend a Free web
+  service for unusually high public outbound traffic, including connections to
+  external databases such as Neon and requests to REST Countries. Render does
+  not publish a numeric threshold. Review **Billing → Monthly Included Usage**
+  and the API's **Metrics → Outbound Bandwidth** in Render. Check compute,
+  transfer and storage usage in the Neon Console.
+  [Render Free limits](https://render.com/docs/free) · [Render service metrics](https://render.com/docs/service-metrics) · [Neon plan limits](https://neon.com/docs/introduction/plans)
+- **Mapbox.** Mapbox GL JS counts web map loads against its own usage and
+  billing limits. Check the Mapbox account's **Statistics** page separately.
+  [Mapbox GL JS pricing](https://docs.mapbox.com/mapbox-gl-js/guides/pricing/) · [Mapbox usage statistics](https://docs.mapbox.com/accounts/guides/statistics/)
 
 ## Browser configuration and safety
 
@@ -130,7 +163,8 @@ return database diagnostics or credentials.
 
 ## Live acceptance checks
 
-1. Verify HTTPS `/live` and `/health` return 200. Verify `/capital` returns the
+1. **Warm Render API and warm Neon.** Verify HTTPS `/live` and `/health`
+   return 200. Verify `/capital` returns the
    imported list and the deployed frontend displays markers and country facts.
    Check the frontend uses the public HTTPS API origin and the API's CORS
    allowlist matches the static site's exact origin.
@@ -139,11 +173,23 @@ return database diagnostics or credentials.
    Use **Reset to default** only when discarding shared demo edits is acceptable.
    The demo is public and anonymous, and reset applies to all visitors. Public
    writes and resets have separate shared request limits.
-3. Leave the database idle for more than five minutes without polling. Confirm
-   compute suspends in Neon, then load capitals and verify it wakes. Use
-   `/live` if checking the API during the idle window. Separately, verify the
-   application loads after Render's idle spin-down and that the frontend retry
-   works if the initial request fails.
+3. **Warm Render API and suspended Neon.** After a successful capital request,
+   wait more than five minutes without database-backed requests or browser
+   polling. Confirm Neon is suspended in its console. Check `/live` once to
+   confirm Render is still warm. Send one `GET /capital` as the first
+   database-backed request, without calling `/health` first. Confirm Neon
+   wakes and that this first request returns 200 with capitals. Record its
+   duration and any timeout. A successful retry alone leaves this check open.
+4. **Both Render and Neon suspended.** Leave both services idle for more than
+   15 minutes without probing either. Confirm their idle states in the
+   dashboards, then open the frontend and verify that capitals load after both
+   services wake. If the initial request fails, verify the frontend retry
+   recovers and record the initial failure.
+5. **Temporary database connection failure.** During an observed transient
+   interruption with the API already running, verify `/live` still returns
+   200 and `/health` reports the database failure. Once connectivity returns,
+   verify `/health` and a fresh `GET /capital` return 200 without restarting
+   the API. Record this check as pending if no interruption is observed.
 
 ## Troubleshooting
 
